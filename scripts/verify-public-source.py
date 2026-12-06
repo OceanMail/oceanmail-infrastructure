@@ -14,7 +14,14 @@ writes — that:
   * a GitHub-recognized license file is present;
   * ``.github/workflows/*.yml`` files do not use patterns this project
     treats as public-CI-unsafe: a ``self-hosted`` runner label or the
-    ``pull_request_target`` trigger.
+    ``pull_request_target`` trigger. A workflow whose execution target this
+    text check cannot see (a runner ``group:``, a ``${{ }}`` expression in
+    ``runs-on``, or a job that calls a reusable workflow) is reported
+    ``not_inspected``, never ``verified``: the absence of a literal
+    ``self-hosted`` token does not certify where it runs.
+
+The verifier does not compare trees or file contents against any expected
+baseline; that is outside what it claims.
 
 Every check reports exactly one of three states: ``verified``, ``failed``,
 or ``not_inspected``. ``not_inspected`` (a network error, a rate limit, an
@@ -91,6 +98,15 @@ _ALLOWED_COMMIT_EMAIL = re.compile(r"^[^@\n]+@users\.noreply\.github\.com$", re.
 _RUNS_ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?runs-on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _SELF_HOSTED_TOKEN_PATTERN = re.compile(r"(?:^|[\s,\[\-])['\"]?self-hosted['\"]?(?:$|[\s,\]])", re.IGNORECASE)
+_BLOCK_SCALAR_INDICATOR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])$")
+# Execution targets a text match cannot resolve: runner groups, expressions
+# in runs-on, and job-level calls to reusable workflows (local or remote).
+_RUNNER_GROUP_TOKEN_PATTERN = re.compile(r"(?:^|[\s{,])['\"]?group['\"]?\s*:", re.IGNORECASE)
+_EXPRESSION_TOKEN_PATTERN = re.compile(r"\$\{\{")
+_USES_KEY_PATTERN = re.compile(
+    r"^([ \t]*(?:-[ \t]+)?)[\"']?uses[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE
+)
+_REUSABLE_WORKFLOW_TOKEN_PATTERN = re.compile(r"\.github/workflows/", re.IGNORECASE)
 _PULL_REQUEST_TARGET_TOKEN_PATTERN = re.compile(
     r"(?:^|[\s,\[\-:])['\"]?pull_request_target['\"]?(?:$|[\s,\]:])", re.IGNORECASE
 )
@@ -142,7 +158,10 @@ def _api_get(path: str) -> dict | list:
         with urllib.request.urlopen(request, timeout=15) as response:  # noqa: S310 (public API only)
             return json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
-        if exc.code == 404:
+        # 404 and 422 are GitHub's answers for a path or ref that does not
+        # exist (422: "No commit found for SHA"); callers decide what that
+        # proves. Everything else is access/network uncertainty.
+        if exc.code in (404, 422):
             raise
         raise NotInspected(f"GET {path} -> HTTP {exc.code}") from exc
     except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
@@ -158,8 +177,10 @@ def check_commit_identity(
     that may mean something different by the time a later request fires."""
     try:
         commit = _api_get(f"/repos/{_quote_path(owner)}/{_quote_path(repo)}/commits/{_quote_path(ref)}")
-    except urllib.error.HTTPError:
-        return [CheckResult("commit_resolves", "failed", f"{ref} does not resolve to a commit")], None
+    except urllib.error.HTTPError as exc:
+        return [
+            CheckResult("commit_resolves", "failed", f"{ref} does not resolve to a commit (HTTP {exc.code})")
+        ], None
     except NotInspected as exc:
         return [CheckResult("commit_resolves", "not_inspected", str(exc))], None
 
@@ -174,7 +195,7 @@ def check_commit_identity(
     results = [CheckResult("commit_resolves", "verified", f"{ref} resolves to {sha}")]
 
     if expected_sha is not None:
-        if sha == expected_sha:
+        if sha.lower() == expected_sha.lower():
             results.append(CheckResult("commit_matches_expected", "verified", sha))
         else:
             results.append(
@@ -212,7 +233,9 @@ def check_license(owner: str, repo: str, ref: str) -> CheckResult:
         license_info = _api_get(
             f"/repos/{_quote_path(owner)}/{_quote_path(repo)}/license?ref={_quote_path(ref)}"
         )
-    except urllib.error.HTTPError:
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            return CheckResult("license_present", "not_inspected", f"license lookup -> HTTP {exc.code}")
         return CheckResult("license_present", "failed", "no GitHub-recognized license file found")
     except NotInspected as exc:
         return CheckResult("license_present", "not_inspected", str(exc))
@@ -230,9 +253,20 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
     lines = text.splitlines()
     for match in key_pattern.finditer(text):
         indent, remainder = match.group(1), match.group(2).split("#", 1)[0]
-        if remainder.strip():
-            if token_pattern.search(remainder):
-                return True
+        # A block scalar indicator (| or > with optional chomping/indent
+        # digits) puts the value on the following indented lines: scan them.
+        value = remainder.strip()
+        # A flow collection opened but not closed on this line ("[" or "{")
+        # continues on the following lines: check this line, then scan them.
+        open_flow = value[:1] in ("[", "{") and (
+            value.count("[") > value.count("]") or value.count("{") > value.count("}")
+        )
+        # A quoted scalar whose closing quote is not on this line continues on
+        # the following lines (multiline or escaped-newline double quotes).
+        open_quote = value[:1] in ('"', "'") and (len(value) < 2 or not value.endswith(value[0]) or value.endswith("\\" + value[0]))
+        if value and token_pattern.search(remainder):
+            return True
+        if value and not open_flow and not open_quote and not _BLOCK_SCALAR_INDICATOR.match(value):
             continue
         base_indent = len(indent)
         start_line = text.count("\n", 0, match.start()) + 1
@@ -241,7 +275,9 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
             if not stripped or stripped.startswith("#"):
                 continue
             this_indent = len(line) - len(line.lstrip(" \t"))
-            if this_indent <= base_indent:
+            # Same-indent "- item" lines are an indentless block sequence
+            # belonging to the key; a same-indent key is a sibling.
+            if this_indent < base_indent or (this_indent == base_indent and not stripped.startswith("-")):
                 break
             if token_pattern.search(stripped.split("#", 1)[0]):
                 return True
@@ -260,7 +296,25 @@ def evaluate_workflow_text(filename: str, text: str) -> CheckResult:
         return CheckResult(
             f"workflow:{filename}", "failed", "prohibited pattern(s) found: " + ", ".join(findings)
         )
-    return CheckResult(f"workflow:{filename}", "verified", "no prohibited pattern found (text match only)")
+    unseen = []
+    if _yaml_key_values_contain(text, _RUNS_ON_KEY_PATTERN, _RUNNER_GROUP_TOKEN_PATTERN):
+        unseen.append("runner group")
+    if _yaml_key_values_contain(text, _RUNS_ON_KEY_PATTERN, _EXPRESSION_TOKEN_PATTERN):
+        unseen.append("expression in runs-on")
+    if _yaml_key_values_contain(text, _USES_KEY_PATTERN, _REUSABLE_WORKFLOW_TOKEN_PATTERN):
+        unseen.append("reusable workflow call")
+    if unseen:
+        return CheckResult(
+            f"workflow:{filename}",
+            "not_inspected",
+            "execution target not resolvable by text match: " + ", ".join(unseen),
+        )
+    return CheckResult(
+        f"workflow:{filename}",
+        "verified",
+        "no self-hosted label, pull_request_target, runner group, runs-on expression or reusable "
+        "workflow call found (text match only)",
+    )
 
 
 def check_workflows(owner: str, repo: str, ref: str) -> list[CheckResult]:

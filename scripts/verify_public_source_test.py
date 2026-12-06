@@ -249,6 +249,18 @@ class WorkflowExecutionTargetTests(unittest.TestCase):
         text = "on: push\njobs:\n  t:\n    runs-on: |\n      self-hosted\n"
         self.assertEqual(self._state(text).state, "failed")
 
+    def test_expression_in_multiline_flow_sequence_runs_on_is_not_inspected(self):
+        text = 'on: push\njobs:\n  t:\n    runs-on: [\n      "${{ matrix.os }}"\n    ]\n'
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_runner_group_in_multiline_flow_mapping_is_not_inspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: {\n      group: private-runners\n    }\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_self_hosted_in_multiline_flow_sequence_fails(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: [\n      self-hosted, linux\n    ]\n"
+        self.assertEqual(self._state(text).state, "failed")
+
     def test_remote_reusable_workflow_is_not_inspected(self):
         text = "on: push\njobs:\n  call:\n    uses: some-org/some-repo/.github/workflows/build.yml@0123abc\n"
         result = self._state(text)

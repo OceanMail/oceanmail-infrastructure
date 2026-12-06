@@ -254,9 +254,15 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
         indent, remainder = match.group(1), match.group(2).split("#", 1)[0]
         # A block scalar indicator (| or > with optional chomping/indent
         # digits) puts the value on the following indented lines: scan them.
-        if remainder.strip() and not _BLOCK_SCALAR_INDICATOR.match(remainder.strip()):
-            if token_pattern.search(remainder):
-                return True
+        value = remainder.strip()
+        # A flow collection opened but not closed on this line ("[" or "{")
+        # continues on the following lines: check this line, then scan them.
+        open_flow = value[:1] in ("[", "{") and (
+            value.count("[") > value.count("]") or value.count("{") > value.count("}")
+        )
+        if value and token_pattern.search(remainder):
+            return True
+        if value and not open_flow and not _BLOCK_SCALAR_INDICATOR.match(value):
             continue
         base_indent = len(indent)
         start_line = text.count("\n", 0, match.start()) + 1

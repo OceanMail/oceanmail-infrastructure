@@ -98,6 +98,7 @@ _ALLOWED_COMMIT_EMAIL = re.compile(r"^[^@\n]+@users\.noreply\.github\.com$", re.
 _RUNS_ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?runs-on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _SELF_HOSTED_TOKEN_PATTERN = re.compile(r"(?:^|[\s,\[\-])['\"]?self-hosted['\"]?(?:$|[\s,\]])", re.IGNORECASE)
+_BLOCK_SCALAR_INDICATOR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])$")
 # Execution targets a text match cannot resolve: runner groups, expressions
 # in runs-on, and job-level calls to reusable workflows (local or remote).
 _RUNNER_GROUP_TOKEN_PATTERN = re.compile(r"(?:^|[\s{,])['\"]?group['\"]?\s*:", re.IGNORECASE)
@@ -251,7 +252,9 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
     lines = text.splitlines()
     for match in key_pattern.finditer(text):
         indent, remainder = match.group(1), match.group(2).split("#", 1)[0]
-        if remainder.strip():
+        # A block scalar indicator (| or > with optional chomping/indent
+        # digits) puts the value on the following indented lines: scan them.
+        if remainder.strip() and not _BLOCK_SCALAR_INDICATOR.match(remainder.strip()):
             if token_pattern.search(remainder):
                 return True
             continue

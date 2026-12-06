@@ -265,6 +265,14 @@ class WorkflowExecutionTargetTests(unittest.TestCase):
         text = "on: push\njobs:\n  call:\n    uses: >-\n      ./.github/workflows/build.yml\n"
         self.assertEqual(self._state(text).state, "not_inspected")
 
+    def test_expression_in_indentless_runs_on_sequence_is_not_inspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on:\n    - ${{ matrix.os }}\n    steps:\n    - run: x\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_indentless_sequence_scan_stops_at_sibling_key(self):
+        text = "on: push\njobs:\n  t:\n    runs-on:\n    - ubuntu-24.04\n    env:\n      X: ${{ github.sha }}\n"
+        self.assertEqual(self._state(text).state, "verified")
+
     def test_remote_reusable_workflow_is_not_inspected(self):
         text = "on: push\njobs:\n  call:\n    uses: some-org/some-repo/.github/workflows/build.yml@0123abc\n"
         result = self._state(text)

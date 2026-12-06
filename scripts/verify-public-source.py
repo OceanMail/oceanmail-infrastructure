@@ -272,7 +272,9 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
             if not stripped or stripped.startswith("#"):
                 continue
             this_indent = len(line) - len(line.lstrip(" \t"))
-            if this_indent <= base_indent:
+            # Same-indent "- item" lines are an indentless block sequence
+            # belonging to the key; a same-indent key is a sibling.
+            if this_indent < base_indent or (this_indent == base_indent and not stripped.startswith("-")):
                 break
             if token_pattern.search(stripped.split("#", 1)[0]):
                 return True

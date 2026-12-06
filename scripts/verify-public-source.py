@@ -103,9 +103,10 @@ _BLOCK_SCALAR_INDICATOR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])$")
 # in runs-on, and job-level calls to reusable workflows (local or remote).
 _RUNNER_GROUP_TOKEN_PATTERN = re.compile(r"(?:^|[\s{,])['\"]?group['\"]?\s*:", re.IGNORECASE)
 _EXPRESSION_TOKEN_PATTERN = re.compile(r"\$\{\{")
-_REUSABLE_WORKFLOW_PATTERN = re.compile(
-    r"^[ \t]*(?:-[ \t]+)?[\"']?uses[\"']?\s*:\s*['\"]?[^\s'\"#]*\.github/workflows/", re.IGNORECASE | re.MULTILINE
+_USES_KEY_PATTERN = re.compile(
+    r"^([ \t]*(?:-[ \t]+)?)[\"']?uses[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE
 )
+_REUSABLE_WORKFLOW_TOKEN_PATTERN = re.compile(r"\.github/workflows/", re.IGNORECASE)
 _PULL_REQUEST_TARGET_TOKEN_PATTERN = re.compile(
     r"(?:^|[\s,\[\-:])['\"]?pull_request_target['\"]?(?:$|[\s,\]:])", re.IGNORECASE
 )
@@ -295,7 +296,7 @@ def evaluate_workflow_text(filename: str, text: str) -> CheckResult:
         unseen.append("runner group")
     if _yaml_key_values_contain(text, _RUNS_ON_KEY_PATTERN, _EXPRESSION_TOKEN_PATTERN):
         unseen.append("expression in runs-on")
-    if _REUSABLE_WORKFLOW_PATTERN.search(text):
+    if _yaml_key_values_contain(text, _USES_KEY_PATTERN, _REUSABLE_WORKFLOW_TOKEN_PATTERN):
         unseen.append("reusable workflow call")
     if unseen:
         return CheckResult(

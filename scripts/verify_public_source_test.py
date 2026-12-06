@@ -261,6 +261,10 @@ class WorkflowExecutionTargetTests(unittest.TestCase):
         text = "on: push\njobs:\n  t:\n    runs-on: [\n      self-hosted, linux\n    ]\n"
         self.assertEqual(self._state(text).state, "failed")
 
+    def test_block_scalar_reusable_workflow_call_is_not_inspected(self):
+        text = "on: push\njobs:\n  call:\n    uses: >-\n      ./.github/workflows/build.yml\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
     def test_remote_reusable_workflow_is_not_inspected(self):
         text = "on: push\njobs:\n  call:\n    uses: some-org/some-repo/.github/workflows/build.yml@0123abc\n"
         result = self._state(text)

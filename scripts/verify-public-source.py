@@ -261,9 +261,12 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
         open_flow = value[:1] in ("[", "{") and (
             value.count("[") > value.count("]") or value.count("{") > value.count("}")
         )
+        # A quoted scalar whose closing quote is not on this line continues on
+        # the following lines (multiline or escaped-newline double quotes).
+        open_quote = value[:1] in ('"', "'") and (len(value) < 2 or not value.endswith(value[0]) or value.endswith("\\" + value[0]))
         if value and token_pattern.search(remainder):
             return True
-        if value and not open_flow and not _BLOCK_SCALAR_INDICATOR.match(value):
+        if value and not open_flow and not open_quote and not _BLOCK_SCALAR_INDICATOR.match(value):
             continue
         base_indent = len(indent)
         start_line = text.count("\n", 0, match.start()) + 1

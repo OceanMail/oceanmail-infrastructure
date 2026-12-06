@@ -273,6 +273,18 @@ class WorkflowExecutionTargetTests(unittest.TestCase):
         text = "on: push\njobs:\n  t:\n    runs-on:\n    - ubuntu-24.04\n    env:\n      X: ${{ github.sha }}\n"
         self.assertEqual(self._state(text).state, "verified")
 
+    def test_expression_in_multiline_double_quoted_runs_on_is_not_inspected(self):
+        text = 'on: push\njobs:\n  t:\n    runs-on: "\\\n      ${{ matrix.os }}"\n'
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_multiline_quoted_reusable_workflow_call_is_not_inspected(self):
+        text = "on: push\njobs:\n  call:\n    uses: '\n      ./.github/workflows/build.yml'\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_closed_quoted_runner_label_is_verified(self):
+        text = 'on: push\njobs:\n  t:\n    runs-on: "ubuntu-24.04"\n    steps:\n      - run: echo ${{ github.sha }}\n'
+        self.assertEqual(self._state(text).state, "verified")
+
     def test_remote_reusable_workflow_is_not_inspected(self):
         text = "on: push\njobs:\n  call:\n    uses: some-org/some-repo/.github/workflows/build.yml@0123abc\n"
         result = self._state(text)

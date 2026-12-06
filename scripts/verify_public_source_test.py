@@ -5,7 +5,8 @@ No network access: every test below feeds already-constructed fixture data
 (commit objects, workflow file text) straight to the pure check functions,
 or exercises the pre-network input validation. Nothing here proves the
 live GitHub API integration works — only that these functions classify
-each fixture correctly. Run with: python3 -m unittest scripts.verify_public_source_test
+each fixture correctly. Run with:
+python3 -m unittest discover -s scripts -p 'verify_public_source_test.py'
 """
 import importlib.util
 import sys
@@ -211,6 +212,83 @@ class WorkflowTextBypassTests(unittest.TestCase):
         )
         result = verify_public_source.evaluate_workflow_text("sibling.yml", text)
         self.assertEqual(result.state, "verified")
+
+
+class WorkflowExecutionTargetTests(unittest.TestCase):
+    """A workflow whose runner this text check cannot resolve must read as
+    not_inspected, never verified (issue #5)."""
+
+    def _state(self, text):
+        return verify_public_source.evaluate_workflow_text("ci.yml", text)
+
+    def test_runner_group_block_is_not_inspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on:\n      group: some-group\n    steps:\n      - run: x\n"
+        result = self._state(text)
+        self.assertEqual(result.state, "not_inspected")
+        self.assertIn("runner group", result.detail)
+
+    def test_runner_group_flow_mapping_is_not_inspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: { group: g, labels: [linux] }\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_expression_in_runs_on_is_not_inspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: ${{ matrix.os }}\n"
+        result = self._state(text)
+        self.assertEqual(result.state, "not_inspected")
+        self.assertIn("expression", result.detail)
+
+    def test_expression_elsewhere_does_not_block_verification(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - run: echo ${{ github.sha }}\n"
+        self.assertEqual(self._state(text).state, "verified")
+
+    def test_remote_reusable_workflow_is_not_inspected(self):
+        text = "on: push\njobs:\n  call:\n    uses: some-org/some-repo/.github/workflows/build.yml@0123abc\n"
+        result = self._state(text)
+        self.assertEqual(result.state, "not_inspected")
+        self.assertIn("reusable workflow", result.detail)
+
+    def test_local_reusable_workflow_is_not_inspected(self):
+        text = "on: push\njobs:\n  call:\n    uses: ./.github/workflows/build.yml\n"
+        self.assertEqual(self._state(text).state, "not_inspected")
+
+    def test_ordinary_step_action_is_not_a_reusable_workflow(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: ubuntu-24.04\n    steps:\n      - uses: actions/checkout@abc\n"
+        self.assertEqual(self._state(text).state, "verified")
+
+    def test_prohibited_pattern_still_fails_before_uninspected(self):
+        text = "on: push\njobs:\n  t:\n    runs-on: [self-hosted]\n  c:\n    uses: ./.github/workflows/x.yml\n"
+        self.assertEqual(self._state(text).state, "failed")
+
+
+class RefSemanticsTests(unittest.TestCase):
+    def _http_error(self, code):
+        import urllib.error
+        return urllib.error.HTTPError("https://api.github.com/x", code, "err", {}, None)
+
+    def test_expected_sha_comparison_ignores_hex_case(self):
+        commit_obj = commit_fixture("ok@users.noreply.github.com")
+        with patch.object(verify_public_source, "_api_get", return_value=commit_obj):
+            checks, sha = verify_public_source.check_commit_identity("o", "r", "A" * 40, "A" * 40)
+        match = [c for c in checks if c.name == "commit_matches_expected"][0]
+        self.assertEqual(match.state, "verified")
+
+    def test_422_unknown_commit_is_failed_not_inconclusive(self):
+        with patch.object(verify_public_source, "_api_get", side_effect=self._http_error(422)):
+            checks, sha = verify_public_source.check_commit_identity("o", "r", "f" * 40, None)
+        self.assertIsNone(sha)
+        self.assertEqual(checks[0].state, "failed")
+
+    def test_api_get_passes_422_through_and_wraps_403(self):
+        import urllib.error
+        for code, expected in ((422, urllib.error.HTTPError), (403, verify_public_source.NotInspected)):
+            with patch.object(verify_public_source.urllib.request, "urlopen", side_effect=self._http_error(code)):
+                with self.assertRaises(expected):
+                    verify_public_source._api_get("/repos/o/r/commits/x")
+
+    def test_license_lookup_non_404_is_not_inspected(self):
+        with patch.object(verify_public_source, "_api_get", side_effect=self._http_error(422)):
+            result = verify_public_source.check_license("o", "r", "a" * 40)
+        self.assertEqual(result.state, "not_inspected")
 
 
 class QuotePathTests(unittest.TestCase):

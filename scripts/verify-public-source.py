@@ -18,14 +18,18 @@ writes — that:
     text check cannot see (a runner ``group:``, a ``${{ }}`` expression in
     ``runs-on``, or a job that calls a reusable workflow) is reported
     ``not_inspected``, never ``verified``: the absence of a literal
-    ``self-hosted`` token does not certify where it runs.
+    ``self-hosted`` token does not certify where it runs. The same holds for
+    a spelling the text check cannot follow: a YAML alias or a backslash
+    escape in an ``on`` or ``runs-on`` value, one of those keys written
+    inside a ``{ }`` mapping or as a ``? key``, or a file in which no ``on``
+    key, or no ``runs-on`` or ``uses`` key, is found at all.
 
 The verifier does not compare trees or file contents against any expected
 baseline; that is outside what it claims.
 
 Every check reports exactly one of three states: ``verified``, ``failed``,
-or ``not_inspected``. ``not_inspected`` (a network error, a rate limit, an
-unexpected response shape) is never silently treated as passing and is
+or ``not_inspected``. ``not_inspected`` (a network error, a dropped
+connection, a rate limit, an unexpected response shape) is never silently treated as passing and is
 never folded into ``verified`` — an inconclusive check must read as
 inconclusive, not clean.
 
@@ -40,7 +44,8 @@ No credential of any kind is used, read, or logged — every request is
 unauthenticated and only ever reads. Refuses outright, before making any
 network request, to target a repository whose name matches this
 organization's historical/frozen/archive naming convention
-(``*-archive``, ``*-prototype``, ``*-sanitizing``, ``bempic*``) — this
+(``*-archive``, ``*-prototype``, ``*-sanitizing``, ``bempic*``), or whose
+name or ref is not one GitHub could have issued (``x-archive/``, ``..``) — this
 utility must never be pointed at private archives, and treats a name that
 merely looks like one as reason enough to refuse rather than to press on
 and see what happens.
@@ -65,6 +70,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
+import http.client
 import json
 import re
 import sys
@@ -89,6 +96,11 @@ _FORBIDDEN_NAME_PATTERN = re.compile(
     r"(-archive|-prototype|-sanitizing)$|^bempic", re.IGNORECASE
 )
 
+# The only characters GitHub allows in an owner or repository name. Anything
+# else (a slash, a query, whitespace) could make the name the guard above
+# looks at differ from the repository the request reaches.
+_VALID_NAME_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+
 # GitHub issues these addresses itself for commits made through its web UI
 # or API with a verified account; they cannot be typed in by hand the way
 # a personal address can, which is why they're the allowed pattern here
@@ -97,8 +109,9 @@ _ALLOWED_COMMIT_EMAIL = re.compile(r"^[^@\n]+@users\.noreply\.github\.com$", re.
 
 _RUNS_ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?runs-on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
 _ON_KEY_PATTERN = re.compile(r"^([ \t]*)[\"']?on[\"']?\s*:[ \t]*(.*)$", re.IGNORECASE | re.MULTILINE)
-_SELF_HOSTED_TOKEN_PATTERN = re.compile(r"(?:^|[\s,\[\-])['\"]?self-hosted['\"]?(?:$|[\s,\]])", re.IGNORECASE)
-_BLOCK_SCALAR_INDICATOR = re.compile(r"^[|>](?:[+-]?[1-9]?|[1-9][+-])$")
+_SELF_HOSTED_TOKEN_PATTERN = re.compile(
+    r"(?:^|[\s,\[{\-:])['\"]?self-hosted['\"]?(?:$|[\s,\]}])", re.IGNORECASE
+)
 # Execution targets a text match cannot resolve: runner groups, expressions
 # in runs-on, and job-level calls to reusable workflows (local or remote).
 _RUNNER_GROUP_TOKEN_PATTERN = re.compile(r"(?:^|[\s{,])['\"]?group['\"]?\s*:", re.IGNORECASE)
@@ -108,7 +121,16 @@ _USES_KEY_PATTERN = re.compile(
 )
 _REUSABLE_WORKFLOW_TOKEN_PATTERN = re.compile(r"\.github/workflows/", re.IGNORECASE)
 _PULL_REQUEST_TARGET_TOKEN_PATTERN = re.compile(
-    r"(?:^|[\s,\[\-:])['\"]?pull_request_target['\"]?(?:$|[\s,\]:])", re.IGNORECASE
+    r"(?:^|[\s,\[{\-:])['\"]?pull_request_target['\"]?(?:$|[\s,\]}:])", re.IGNORECASE
+)
+# Spellings of a key or value that a text match cannot follow.
+_ALIAS_TOKEN_PATTERN = re.compile(r"(?:^|[,\[{:]|-[ \t])\s*\*[^\s,\[\]{}*]")
+_ESCAPE_TOKEN_PATTERN = re.compile(r"\\")
+_UNSEEN_KEY_PATTERN = re.compile(
+    r"[{,]\s*[\"']?(?:on|runs-on)[\"']?\s*:|^[ \t]*(?:-[ \t]+)*\?\s+[\"']?(?:on|runs-on)[\"']?\s*$", re.IGNORECASE
+)
+_FLOW_REUSABLE_WORKFLOW_PATTERN = re.compile(
+    r"[{,]\s*[\"']?uses[\"']?\s*:[^,}]*\.github/workflows/", re.IGNORECASE
 )
 
 
@@ -149,6 +171,19 @@ def refuse_if_forbidden_name(owner: str, repo: str) -> None:
         )
 
 
+def refuse_if_malformed_target(owner: str, repo: str, ref: str) -> None:
+    """Refuse a target whose request path could name something other than
+    ``owner/repo`` at ``ref``, such as ``x-archive/`` or a ref with ``..``."""
+    for name in (owner, repo):
+        # ".git" is not allowed at the end of a repository name, and hides the
+        # rest of the name from the pattern above.
+        if not _VALID_NAME_PATTERN.fullmatch(name) or name in (".", "..") or name.lower().endswith(".git"):
+            raise ValueError(f"expected owner/repo[@ref], got {owner}/{repo}: {name!r} is not a GitHub name")
+    # Git itself refuses these in a ref name, so nothing valid is lost.
+    if not ref or ".." in ref or "//" in ref or ref.startswith("/") or ref.endswith("/"):
+        raise ValueError(f"expected owner/repo[@ref], got {owner}/{repo}@{ref}: not a valid ref")
+
+
 def _api_get(path: str) -> dict | list:
     request = urllib.request.Request(
         f"{API_ROOT}{path}",
@@ -164,8 +199,11 @@ def _api_get(path: str) -> dict | list:
         if exc.code in (404, 422):
             raise
         raise NotInspected(f"GET {path} -> HTTP {exc.code}") from exc
-    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        raise NotInspected(f"GET {path} -> {exc}") from exc
+    except (OSError, http.client.HTTPException, ValueError) as exc:
+        # OSError covers URLError, timeouts and resets, also in the middle of
+        # the body; HTTPException covers a short or garbled response; ValueError
+        # covers a body that is not UTF-8 or not JSON.
+        raise NotInspected(f"GET {path} -> {type(exc).__name__}: {exc}") from exc
 
 
 def check_commit_identity(
@@ -210,20 +248,26 @@ def check_commit_identity(
 
 def check_commit_identity_policy(commit: dict) -> CheckResult:
     """Fixture-friendly: takes an already-fetched commit object, not a repo/ref."""
-    commit_info = commit.get("commit", {})
-    emails = [
-        commit_info.get("author", {}).get("email"),
-        commit_info.get("committer", {}).get("email"),
-    ]
-    emails = [email for email in emails if email]
-    if not emails:
-        return CheckResult("commit_identity_policy", "not_inspected", "no author/committer email in response")
+    commit_info = commit.get("commit")
+    emails = []
+    missing = []
+    for role in ("author", "committer"):
+        person = commit_info.get(role) if isinstance(commit_info, dict) else None
+        email = person.get("email") if isinstance(person, dict) else None
+        if isinstance(email, str) and email:
+            emails.append(email)
+        else:
+            missing.append(role)
     bad = [email for email in emails if not _ALLOWED_COMMIT_EMAIL.match(email)]
     if bad:
         return CheckResult(
             "commit_identity_policy",
             "failed",
             "author/committer email does not match the allowed noreply pattern: " + ", ".join(bad),
+        )
+    if missing:
+        return CheckResult(
+            "commit_identity_policy", "not_inspected", f"no {' or '.join(missing)} email in response"
         )
     return CheckResult("commit_identity_policy", "verified", "author/committer emails match allowed pattern")
 
@@ -241,34 +285,44 @@ def check_license(owner: str, repo: str, ref: str) -> CheckResult:
         return CheckResult("license_present", "not_inspected", str(exc))
     if not isinstance(license_info, dict):
         return CheckResult("license_present", "not_inspected", "unexpected response shape for license lookup")
-    spdx = (license_info.get("license") or {}).get("spdx_id", "unknown")
+    license_entry = license_info.get("license")
+    spdx = license_entry.get("spdx_id", "unknown") if isinstance(license_entry, dict) else "unknown"
     return CheckResult("license_present", "verified", f"license file present, detected SPDX id: {spdx}")
 
 
+def _strip_comment(line: str) -> str:
+    """Drop a YAML comment: a ``#`` at the start of the line or after white
+    space, outside quotes. A quote left open keeps the whole line, so a doubt
+    means more text to match, never less."""
+    quote_char = ""
+    for index, char in enumerate(line):
+        if quote_char:
+            if char == quote_char:
+                quote_char = ""
+        elif char in "\"'" and (index == 0 or line[index - 1] in " \t,[{:"):
+            quote_char = char
+        elif char == "#" and (index == 0 or line[index - 1] in " \t"):
+            return line[:index]
+    return line
+
+
+def _flow_depth(text: str) -> int:
+    return sum(text.count(c) for c in "[{") - sum(text.count(c) for c in "]}")
+
+
 def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: re.Pattern) -> bool:
-    """Best-effort scan for a token appearing as the same-line scalar/flow-sequence
-    value of a ``key:``, or as a block-sequence item indented under it anywhere in
-    that block (not just the first item). Still pure text matching, not a YAML
+    """Best-effort scan for a token in the value of a ``key:``: on the same line,
+    or on the lines that continue it. Those are the more indented lines, the
+    items of a sequence at the key's own indent, and everything up to the
+    closing bracket of a flow collection. Still pure text matching, not a YAML
     parser — see the module docstring for what that does and doesn't catch."""
-    lines = text.splitlines()
+    lines = text.split("\n")
     for match in key_pattern.finditer(text):
-        indent, remainder = match.group(1), match.group(2).split("#", 1)[0]
-        # A block scalar indicator (| or > with optional chomping/indent
-        # digits) puts the value on the following indented lines: scan them.
-        value = remainder.strip()
-        # A flow collection opened but not closed on this line ("[" or "{")
-        # continues on the following lines: check this line, then scan them.
-        open_flow = value[:1] in ("[", "{") and (
-            value.count("[") > value.count("]") or value.count("{") > value.count("}")
-        )
-        # A quoted scalar whose closing quote is not on this line continues on
-        # the following lines (multiline or escaped-newline double quotes).
-        open_quote = value[:1] in ('"', "'") and (len(value) < 2 or not value.endswith(value[0]) or value.endswith("\\" + value[0]))
-        if value and token_pattern.search(remainder):
+        value = _strip_comment(match.group(2))
+        if token_pattern.search(value):
             return True
-        if value and not open_flow and not open_quote and not _BLOCK_SCALAR_INDICATOR.match(value):
-            continue
-        base_indent = len(indent)
+        base_indent = len(match.group(1))
+        depth = _flow_depth(value) if value.strip()[:1] in ("[", "{") else 0
         start_line = text.count("\n", 0, match.start()) + 1
         for line in lines[start_line:]:
             stripped = line.strip()
@@ -276,17 +330,26 @@ def _yaml_key_values_contain(text: str, key_pattern: re.Pattern, token_pattern: 
                 continue
             this_indent = len(line) - len(line.lstrip(" \t"))
             # Same-indent "- item" lines are an indentless block sequence
-            # belonging to the key; a same-indent key is a sibling.
-            if this_indent < base_indent or (this_indent == base_indent and not stripped.startswith("-")):
+            # belonging to the key; a same-indent key is a sibling. Inside an
+            # open flow collection indentation means nothing.
+            if depth <= 0 and (
+                this_indent < base_indent or (this_indent == base_indent and not stripped.startswith("-"))
+            ):
                 break
-            if token_pattern.search(stripped.split("#", 1)[0]):
+            content = _strip_comment(line)
+            if token_pattern.search(content):
                 return True
+            if depth > 0:
+                depth += _flow_depth(content)
     return False
 
 
 def evaluate_workflow_text(filename: str, text: str) -> CheckResult:
     """Fixture-friendly: pure text-pattern check, no network. Not a YAML parser
     — see the module docstring for exactly what that means and doesn't mean."""
+    # A byte order mark would hide a key on the first line, and a lone CR is a
+    # YAML line break too.
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     findings = []
     if _yaml_key_values_contain(text, _RUNS_ON_KEY_PATTERN, _SELF_HOSTED_TOKEN_PATTERN):
         findings.append("self-hosted runner label")
@@ -303,11 +366,24 @@ def evaluate_workflow_text(filename: str, text: str) -> CheckResult:
         unseen.append("expression in runs-on")
     if _yaml_key_values_contain(text, _USES_KEY_PATTERN, _REUSABLE_WORKFLOW_TOKEN_PATTERN):
         unseen.append("reusable workflow call")
+    elif any(_FLOW_REUSABLE_WORKFLOW_PATTERN.search(_strip_comment(line)) for line in text.split("\n")):
+        unseen.append("reusable workflow call")
+    for label, key_pattern in (("on", _ON_KEY_PATTERN), ("runs-on", _RUNS_ON_KEY_PATTERN)):
+        if _yaml_key_values_contain(text, key_pattern, _ALIAS_TOKEN_PATTERN):
+            unseen.append(f"YAML alias in {label}")
+        if _yaml_key_values_contain(text, key_pattern, _ESCAPE_TOKEN_PATTERN):
+            unseen.append(f"backslash escape in {label}")
+    if any(_UNSEEN_KEY_PATTERN.search(_strip_comment(line)) for line in text.split("\n")):
+        unseen.append("on or runs-on key inside a flow mapping or as an explicit key")
+    if not _ON_KEY_PATTERN.search(text):
+        unseen.append("no on key found")
+    if not _RUNS_ON_KEY_PATTERN.search(text) and not _USES_KEY_PATTERN.search(text):
+        unseen.append("no runs-on or uses key found")
     if unseen:
         return CheckResult(
             f"workflow:{filename}",
             "not_inspected",
-            "execution target not resolvable by text match: " + ", ".join(unseen),
+            "trigger or execution target not resolvable by text match: " + ", ".join(unseen),
         )
     return CheckResult(
         f"workflow:{filename}",
@@ -341,7 +417,12 @@ def check_workflows(owner: str, repo: str, ref: str) -> list[CheckResult]:
                 CheckResult("workflows", "not_inspected", "unexpected entry shape in workflow directory listing")
             )
             continue
-        name = entry.get("name", "")
+        name = entry.get("name")
+        if not isinstance(name, str) or not name:
+            results.append(
+                CheckResult("workflows", "not_inspected", "entry without a name in workflow directory listing")
+            )
+            continue
         if not (name.endswith(".yml") or name.endswith(".yaml")):
             continue
         try:
@@ -357,9 +438,18 @@ def check_workflows(owner: str, repo: str, ref: str) -> list[CheckResult]:
             if file_info.get("encoding") != "base64":
                 results.append(CheckResult(f"workflow:{name}", "not_inspected", "unexpected content encoding"))
                 continue
-            text = base64.b64decode(file_info["content"]).decode("utf-8", errors="replace")
+            content = file_info.get("content")
+            if not isinstance(content, str):
+                results.append(CheckResult(f"workflow:{name}", "not_inspected", "workflow file without content"))
+                continue
+            # GitHub wraps the base64 text in lines; anything else that is not
+            # base64 is an error, not something to skip over.
+            text = base64.b64decode("".join(content.split()), validate=True).decode("utf-8")
         except (urllib.error.HTTPError, NotInspected) as exc:
             results.append(CheckResult(f"workflow:{name}", "not_inspected", str(exc)))
+            continue
+        except (binascii.Error, ValueError) as exc:
+            results.append(CheckResult(f"workflow:{name}", "not_inspected", f"content not readable: {exc}"))
             continue
         results.append(evaluate_workflow_text(name, text))
     if not results:
@@ -375,6 +465,7 @@ def verify_repo_ref(repo_ref: str) -> RepoReport:
     if "/" not in owner_repo:
         raise ValueError(f"expected owner/repo[@ref], got {repo_ref!r}")
     owner, repo = owner_repo.split("/", 1)
+    refuse_if_malformed_target(owner, repo, ref)
     refuse_if_forbidden_name(owner, repo)
 
     # A ref that is itself a 40-char hex string is treated as the expected

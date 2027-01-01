@@ -8,6 +8,8 @@ live GitHub API integration works — only that these functions classify
 each fixture correctly. Run with:
 python3 -m unittest discover -s scripts -p 'verify_public_source_test.py'
 """
+import base64
+import http.client
 import importlib.util
 import sys
 import unittest
@@ -126,7 +128,7 @@ class WorkflowTextTests(unittest.TestCase):
         # Documents, rather than hides, the text-matching tool's known
         # false-positive shape — see the module docstring's explicit
         # "not a complete YAML security parser" disclaimer.
-        text = "# we used to run this on self-hosted, not anymore\nruns-on: ubuntu-24.04\n"
+        text = "# we used to run this on self-hosted, not anymore\non: push\nruns-on: ubuntu-24.04\n"
         result = verify_public_source.evaluate_workflow_text("commented.yml", text)
         self.assertEqual(result.state, "verified", "the pattern only matches an actual runs-on: value")
 
@@ -168,12 +170,12 @@ class WorkflowTextBypassTests(unittest.TestCase):
     def test_similarly_named_label_is_not_a_false_positive(self):
         # "self-hosted-build-2" is a different token; the checker must not
         # match on a mere substring.
-        text = "jobs:\n  build:\n    runs-on: self-hosted-build-2\n"
+        text = "on: push\njobs:\n  build:\n    runs-on: self-hosted-build-2\n"
         result = verify_public_source.evaluate_workflow_text("similar.yml", text)
         self.assertEqual(result.state, "verified")
 
     def test_unrelated_key_starting_with_on_is_not_matched(self):
-        text = "jobs:\n  build:\n    online-check: true\n    runs-on: ubuntu-24.04\n"
+        text = "on: push\njobs:\n  build:\n    online-check: true\n    runs-on: ubuntu-24.04\n"
         result = verify_public_source.evaluate_workflow_text("notatrigger.yml", text)
         self.assertEqual(result.state, "verified")
 
@@ -203,6 +205,7 @@ class WorkflowTextBypassTests(unittest.TestCase):
 
     def test_block_list_scan_stops_at_a_dedented_sibling_key(self):
         text = (
+            "on: push\n"
             "jobs:\n"
             "  build:\n"
             "    runs-on:\n"
@@ -302,6 +305,69 @@ class WorkflowExecutionTargetTests(unittest.TestCase):
     def test_prohibited_pattern_still_fails_before_uninspected(self):
         text = "on: push\njobs:\n  t:\n    runs-on: [self-hosted]\n  c:\n    uses: ./.github/workflows/x.yml\n"
         self.assertEqual(self._state(text).state, "failed")
+
+
+class UnseenSpellingTests(unittest.TestCase):
+    """YAML spellings that used to read as verified although the workflow
+    used a prohibited setting, or may have."""
+
+    JOB = "jobs:\n  t:\n    runs-on: ubuntu-24.04\n"
+
+    def _state(self, text):
+        return verify_public_source.evaluate_workflow_text("ci.yml", text).state
+
+    def test_prohibited_settings_fail(self):
+        cases = {
+            "trigger in a flow mapping": "on: {pull_request_target: {}}\n" + self.JOB,
+            "trigger in a flow mapping, no spaces": "on: {push: {},pull_request_target: }\n" + self.JOB,
+            "label in a flow mapping": "on: push\njobs:\n  t:\n    runs-on: {labels: self-hosted}\n",
+            "quoted label in a flow mapping": "on: push\njobs:\n  t:\n    runs-on: {labels: 'self-hosted'}\n",
+            "label under labels": "on: push\njobs:\n  t:\n    runs-on:\n      labels: self-hosted\n",
+            "byte order mark": "\ufeffon: pull_request_target\n" + self.JOB,
+            "lone CR line breaks": ("on: pull_request_target\n" + self.JOB).replace("\n", "\r"),
+            "CRLF line breaks": ("on:\n- pull_request_target\n" + self.JOB).replace("\n", "\r\n"),
+            "hash inside a label": "on: push\njobs:\n  t:\n    runs-on: [a#b, self-hosted]\n",
+            "hash inside quotes": "on: push\njobs:\n  t:\n    runs-on: ['a #b', self-hosted]\n",
+            "anchor before a block": "on: push\njobs:\n  t:\n    runs-on: &r\n      - self-hosted\n",
+            "tag before a block": "on: !!seq\n  - pull_request_target\n" + self.JOB,
+            "flow closed at column 0": "on: [\npush,\npull_request_target\n]\n" + self.JOB,
+            "other line separators before it": "# \u2028 \x0b \x85\non:\n  pull_request_target:\n" + self.JOB,
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._state(text), "failed")
+
+    def test_what_the_text_check_cannot_follow_is_not_inspected(self):
+        cases = {
+            "alias": "x: &r self-hosted\non: push\njobs:\n  t:\n    runs-on: *r\n",
+            "alias in a list": "x: &r self-hosted\non: push\njobs:\n  t:\n    runs-on:\n      - *r\n",
+            "alias in a flow list": "x: &r pull_request_target\non: [push, *r]\n" + self.JOB,
+            "escape": 'on: "pull_request\\x5ftarget"\n' + self.JOB,
+            "job in a flow mapping": "on: push\njobs: {t: {runs-on: self-hosted}}\n",
+            "whole file in a flow mapping": "{on: pull_request_target, jobs: {t: {runs-on: ubuntu-24.04}}}\n",
+            "explicit key": "? on\n: pull_request_target\n" + self.JOB,
+            "reusable call in a flow mapping": (
+                "on: push\njobs:\n  t:\n    runs-on: ubuntu-24.04\n  c: {uses: ./.github/workflows/x.yml}\n"
+            ),
+            "no trigger": self.JOB,
+            "no jobs": "on: push\n",
+            "empty": "",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._state(text), "not_inspected")
+
+    def test_ordinary_workflows_stay_verified(self):
+        cases = {
+            "cron": "on:\n  schedule:\n    - cron: '17 */6 * * *'\n" + self.JOB,
+            "quoted glob": "on:\n  push:\n    branches: ['*', \"release/**\"]\n" + self.JOB,
+            "comment after the value": "on: push # not pull_request_target\n" + self.JOB,
+            "comment after a label": "on: push\njobs:\n  t:\n    runs-on: ubuntu-24.04 # not self-hosted\n",
+            "step in a flow mapping": "on: push\n" + self.JOB + "    steps:\n      - {uses: actions/checkout@abc}\n",
+        }
+        for name, text in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self._state(text), "verified")
 
 
 class RefSemanticsTests(unittest.TestCase):
@@ -464,6 +530,95 @@ class ApiGetDecodeTests(unittest.TestCase):
                 verify_public_source._api_get("/repos/OceanMail/oceanmail-station/commits/main")
 
 
+class DroppedConnectionTests(unittest.TestCase):
+    """A connection that fails at any point is inconclusive, not a crash."""
+
+    def test_errors_from_opening_or_reading_are_not_inspected(self):
+        errors = (
+            ConnectionResetError("reset"),
+            TimeoutError("timed out"),
+            http.client.IncompleteRead(b"{"),
+            http.client.RemoteDisconnected("closed"),
+            http.client.BadStatusLine("?"),
+        )
+
+        class Response:
+            def __init__(self, error):
+                self.error = error
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_exc):
+                return False
+
+            def read(self):
+                raise self.error
+
+        for error in errors:
+            for where, mocked in (("open", {"side_effect": error}), ("read", {"return_value": Response(error)})):
+                with self.subTest(error=type(error).__name__, where=where):
+                    with patch.object(verify_public_source.urllib.request, "urlopen", **mocked):
+                        report = verify_public_source.verify_repo_ref("OceanMail/oceanmail-station@main")
+                    self.assertEqual(report.overall(), "not_inspected")
+
+
+class MalformedFieldTests(unittest.TestCase):
+    NOREPLY = "1+a@users.noreply.github.com"
+
+    def test_missing_or_null_identity_is_not_inspected(self):
+        person = {"email": self.NOREPLY}
+        for commit in (
+            None,
+            "text",
+            {"author": None, "committer": None},
+            {"author": None, "committer": person},
+            {"author": person, "committer": None},
+            {"author": person, "committer": {"email": 7}},
+            {"author": person},
+        ):
+            with self.subTest(commit=commit):
+                result = verify_public_source.check_commit_identity_policy({"sha": "a" * 40, "commit": commit})
+                self.assertEqual(result.state, "not_inspected")
+
+    def test_a_prohibited_address_fails_even_when_the_other_is_missing(self):
+        commit = {"author": None, "committer": {"email": "jane@example.com"}}
+        result = verify_public_source.check_commit_identity_policy({"sha": "a" * 40, "commit": commit})
+        self.assertEqual(result.state, "failed")
+
+    def test_license_entry_of_another_type_does_not_crash(self):
+        with patch.object(verify_public_source, "_api_get", return_value={"license": "AGPL"}):
+            result = verify_public_source.check_license("o", "r", "main")
+        self.assertEqual(result.state, "verified")
+        self.assertIn("unknown", result.detail)
+
+    def _workflow_states(self, entry, file_info):
+        with patch.object(verify_public_source, "_api_get", side_effect=[[entry], file_info]):
+            return [r.state for r in verify_public_source.check_workflows("o", "r", "main")]
+
+    def test_unreadable_workflow_file_is_not_inspected(self):
+        entry = {"name": "ci.yml"}
+        for file_info in (
+            {"encoding": "base64"},
+            {"encoding": "base64", "content": None},
+            {"encoding": "base64", "content": "%%%"},
+            {"encoding": "base64", "content": "abc"},
+            {"encoding": "base64", "content": base64.b64encode(b"\xff\xfeo\x00n\x00").decode()},
+        ):
+            with self.subTest(file_info=file_info):
+                self.assertEqual(self._workflow_states(entry, file_info), ["not_inspected"])
+
+    def test_line_wrapped_content_is_read(self):
+        text = b"on: push\njobs:\n  t:\n    runs-on: ubuntu-24.04\n"
+        file_info = {"encoding": "base64", "content": base64.encodebytes(text).decode()}
+        self.assertEqual(self._workflow_states({"name": "ci.yml"}, file_info), ["verified"])
+
+    def test_entry_without_a_usable_name_is_not_inspected(self):
+        for entry in ({}, {"name": None}, {"name": 3}):
+            with self.subTest(entry=entry):
+                self.assertEqual(self._workflow_states(entry, None), ["not_inspected"])
+
+
 class ForbiddenNameTests(unittest.TestCase):
     def test_archive_suffix_is_refused(self):
         with self.assertRaises(ValueError):
@@ -486,6 +641,28 @@ class ForbiddenNameTests(unittest.TestCase):
         # access at all and still exercise the real entry point.
         with self.assertRaises(ValueError):
             verify_public_source.verify_repo_ref("example-org/example-archive@main")
+
+    def test_a_target_that_hides_its_name_is_refused_before_any_request(self):
+        targets = (
+            "OceanMail/x-archive/@main",
+            "OceanMail/x-archive/",
+            "OceanMail/x-archive.git@main",
+            "OceanMail/x-archive?a@main",
+            "OceanMail/x-archive @main",
+            "OceanMail/sub/x-archive@main",
+            "OceanMail/../x@main",
+            "/x@main",
+            "OceanMail/@main",
+            "OceanMail/ok@",
+            "OceanMail/ok@../../x-archive/commits/main",
+            "OceanMail/ok@/main",
+            "OceanMail/ok@main/",
+        )
+        for target in targets:
+            with self.subTest(target), patch.object(verify_public_source, "_api_get") as api_get:
+                with self.assertRaises(ValueError):
+                    verify_public_source.verify_repo_ref(target)
+                api_get.assert_not_called()
 
 
 class CheckResultTests(unittest.TestCase):
